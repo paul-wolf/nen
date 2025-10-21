@@ -1,0 +1,17 @@
+[project]
+name = "nen"
+version = "0.1.0"
+description = "Terminal file browser with preview"
+authors = [
+    {name = "Paul Wolf",email = "paul@teamed.global"}
+]
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pygments (>=2.19.2,<3.0.0)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
