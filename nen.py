@@ -3,6 +3,7 @@ import curses, os, sys, subprocess, stat, signal, locale, json
 from pathlib import Path
 from tree_sitter import Language, Parser
 import tree_sitter_python
+import jedi
 
 locale.setlocale(locale.LC_ALL, "")
 ENC = "utf-8"
@@ -150,6 +151,46 @@ def find_node_in_tree(root, target_path):
 
     return None, 0
 
+def get_word_under_cursor(line_text, col):
+    """Extract the word/identifier under the cursor position"""
+    if not line_text or col >= len(line_text):
+        return None
+
+    # Check if we're on a valid identifier character
+    if not (line_text[col].isalnum() or line_text[col] == '_'):
+        return None
+
+    # Find start of word
+    start = col
+    while start > 0 and (line_text[start - 1].isalnum() or line_text[start - 1] == '_'):
+        start -= 1
+
+    # Find end of word
+    end = col
+    while end < len(line_text) and (line_text[end].isalnum() or line_text[end] == '_'):
+        end += 1
+
+    return line_text[start:end]
+
+def jump_to_definition(file_path, line_num, col_num):
+    """Use jedi to find definition. Returns (target_path, target_line, target_col) or None"""
+    try:
+        # Read the file content for Jedi
+        with open(file_path, 'r') as f:
+            source = f.read()
+
+        script = jedi.Script(source, path=file_path)
+        # Jedi uses 1-based line numbers
+        definitions = script.goto(line_num + 1, col_num)
+
+        if definitions:
+            defn = definitions[0]
+            if defn.module_path:
+                return (Path(defn.module_path), defn.line - 1 if defn.line else 0, defn.column or 0)
+    except Exception:
+        pass
+    return None
+
 class Node:
     __slots__ = ("path","is_dir","expanded","depth","children","loaded")
     def __init__(self, path: Path, depth=0):
@@ -276,7 +317,7 @@ def render_highlighted_line(stdscr, y, x, line_text, max_width, tree, line_num, 
             stdscr.addstr(y, col, char)
         col += 1
 
-def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0):
+def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None):
     h, w = stdscr.getmaxyx()
     stdscr.erase()
     # left pane
@@ -336,7 +377,8 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
 
     # status line
     if viewer_mode:
-        status = " ↑/↓ move  ← exit viewer  q quit "
+        jump_info = f" [{len(jump_stack)}]" if jump_stack and len(jump_stack) > 0 else ""
+        status = f" ↑/↓ move  d jump  b back{jump_info}  ← exit  q quit "
     else:
         status = " ↑/↓ move  ← collapse  → expand/view  Enter open  q quit "
     stdscr.addnstr(h-1, 0, status.ljust(w-1), w-1, curses.A_REVERSE)
@@ -373,6 +415,10 @@ def main(stdscr):
     viewer_cursor_col = 0   # Column in the file
     viewer_scroll_offset = 0  # Top line being displayed
 
+    # Jump stack for jump-to-definition and jump-back
+    # Each entry: (file_path, line, col, nav_cursor_pos)
+    jump_stack = []
+
     preview_cache = {}
     focused_path = visible[cursor].path if visible else start
     preview = read_preview(focused_path) if focused_path.is_file() else {"text": f"[{focused_path.name}/]", "tree": None}
@@ -398,7 +444,7 @@ def main(stdscr):
         if fpath.is_file():
             save_state(start, fpath)
 
-        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset)
+        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack)
 
         ch = stdscr.getch()
 
@@ -504,6 +550,56 @@ def main(stdscr):
             elif ch == 22:  # Ctrl-v
                 viewer_cursor_line = min(viewer_cursor_line + visible_lines, max_line)
                 viewer_scroll_offset = min(viewer_scroll_offset + visible_lines, max(0, max_line - visible_lines + 1))
+            # b: Jump back
+            elif ch == ord('b'):
+                if jump_stack:
+                    prev_path, prev_line, prev_col, prev_nav_cursor = jump_stack.pop()
+                    # Navigate to the file
+                    if prev_path != fpath:
+                        _, cursor = find_node_in_tree(root, prev_path)
+                        visible = build_visible(root)
+                        focused = visible[cursor]
+                        fpath = focused.path
+                        if fpath not in preview_cache:
+                            preview_cache[fpath] = read_preview(fpath)
+                        preview = preview_cache[fpath]
+                    # Position viewer cursor
+                    viewer_cursor_line = prev_line
+                    viewer_cursor_col = prev_col
+                    # Ensure visible
+                    if viewer_cursor_line < viewer_scroll_offset:
+                        viewer_scroll_offset = viewer_cursor_line
+                    elif viewer_cursor_line >= viewer_scroll_offset + visible_lines:
+                        viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
+            # d: Jump to definition
+            elif ch == ord('d') and fpath.suffix == '.py':
+                # Get word under cursor
+                if viewer_cursor_line < len(lines):
+                    word = get_word_under_cursor(lines[viewer_cursor_line], viewer_cursor_col)
+                    if word:
+                        # Try to jump to definition
+                        result = jump_to_definition(fpath, viewer_cursor_line, viewer_cursor_col)
+                        if result:
+                            target_path, target_line, target_col = result
+                            # Push current position onto jump stack
+                            jump_stack.append((fpath, viewer_cursor_line, viewer_cursor_col, cursor))
+                            # Navigate to target
+                            if target_path != fpath:
+                                _, cursor = find_node_in_tree(root, target_path)
+                                visible = build_visible(root)
+                                focused = visible[cursor]
+                                fpath = focused.path
+                                if fpath not in preview_cache:
+                                    preview_cache[fpath] = read_preview(fpath)
+                                preview = preview_cache[fpath]
+                            # Position viewer cursor
+                            viewer_cursor_line = target_line
+                            viewer_cursor_col = target_col
+                            # Ensure visible
+                            if viewer_cursor_line < viewer_scroll_offset:
+                                viewer_scroll_offset = viewer_cursor_line
+                            elif viewer_cursor_line >= viewer_scroll_offset + visible_lines:
+                                viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
             # ESC starts Meta key sequences
             elif ch == 27:  # ESC - need to check next char
                 stdscr.nodelay(True)
