@@ -212,7 +212,7 @@ def render_highlighted_line(stdscr, y, x, line_text, max_width, tree, line_num, 
             stdscr.addstr(y, col, char)
         col += 1
 
-def draw(stdscr, left_w, nodes, cursor_idx, preview_data):
+def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0):
     h, w = stdscr.getmaxyx()
     stdscr.erase()
     # left pane
@@ -225,10 +225,10 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data):
             marker = "▾ " if n.expanded else "▸ "
         name = n.path.name or str(n.path)
         line = prefix + marker + name
-        if sel:
+        if sel and not viewer_mode:  # Only highlight in navigation mode
             stdscr.attron(curses.A_REVERSE)
         stdscr.addnstr(i, 0, line, left_w-1)
-        if sel:
+        if sel and not viewer_mode:
             stdscr.attroff(curses.A_REVERSE)
 
     # vertical divider
@@ -245,16 +245,36 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data):
 
         # render preview text
         lines = preview_text.splitlines() if preview_text else []
-        for i in range(min(len(lines), h - 2)):
+        visible_lines = h - 2  # Reserve space for status bar
+
+        # Apply scroll offset
+        display_start = viewer_scroll_offset
+        display_end = min(viewer_scroll_offset + visible_lines, len(lines))
+
+        for i in range(display_start, display_end):
+            screen_row = i - viewer_scroll_offset
             try:
-                render_highlighted_line(stdscr, i, rcol, lines[i], w - rcol - 1, tree, i, source_bytes)
+                render_highlighted_line(stdscr, screen_row, rcol, lines[i], w - rcol - 1, tree, i, source_bytes)
             except Exception:
                 # Fallback to plain rendering on error
                 safe_line = lines[i].replace('\0', '�')
-                stdscr.addnstr(i, rcol, safe_line, w - rcol - 1)
+                stdscr.addnstr(screen_row, rcol, safe_line, w - rcol - 1)
+
+        # Show cursor in viewer mode
+        if viewer_mode and viewer_cursor_line >= display_start and viewer_cursor_line < display_end:
+            cursor_screen_row = viewer_cursor_line - viewer_scroll_offset
+            cursor_screen_col = rcol + viewer_cursor_col
+            if cursor_screen_col < w:
+                try:
+                    stdscr.chgat(cursor_screen_row, cursor_screen_col, 1, curses.A_REVERSE)
+                except:
+                    pass
 
     # status line
-    status = " ↑/↓ move  ← collapse  → expand  Enter open  q quit "
+    if viewer_mode:
+        status = " ↑/↓ move  ← exit viewer  q quit "
+    else:
+        status = " ↑/↓ move  ← collapse  → expand/view  Enter open  q quit "
     stdscr.addnstr(h-1, 0, status.ljust(w-1), w-1, curses.A_REVERSE)
 
     stdscr.refresh()
@@ -274,6 +294,12 @@ def main(stdscr):
     visible = build_visible(root)
     cursor = 0
     left_w = max(30, min(60, stdscr.getmaxyx()[1] // 2))
+
+    # Viewer mode state
+    viewer_mode = False  # False = navigation mode, True = viewer mode
+    viewer_cursor_line = 0  # Line number in the file
+    viewer_cursor_col = 0   # Column in the file
+    viewer_scroll_offset = 0  # Top line being displayed
 
     preview_cache = {}
     focused_path = visible[cursor].path if visible else start
@@ -296,47 +322,96 @@ def main(stdscr):
             preview_cache[fpath] = read_preview(fpath) if fpath.is_file() else {"text": f"[{fpath.name}/]", "tree": None}
         preview = preview_cache[fpath]
 
-        draw(stdscr, left_w, visible, cursor, preview)
+        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset)
 
         ch = stdscr.getch()
         if ch in (ord('q'), 27):  # q or ESC
             break
-        elif ch in (curses.KEY_DOWN, ord('j')):
-            cursor = min(cursor+1, len(visible)-1)
-        elif ch in (curses.KEY_UP, ord('k')):
-            cursor = max(cursor-1, 0)
-        elif ch in (curses.KEY_RIGHT, ord('l'), ord(' ')):
-            if focused.is_dir:
-                if not focused.expanded:
+
+        # Handle viewer mode navigation
+        if viewer_mode:
+            preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
+            lines = preview_text.splitlines() if preview_text else []
+            max_line = max(0, len(lines) - 1)
+
+            if ch in (curses.KEY_DOWN, ord('j')):
+                viewer_cursor_line = min(viewer_cursor_line + 1, max_line)
+                # Auto-scroll if cursor goes off screen
+                visible_lines = h - 2
+                if viewer_cursor_line >= viewer_scroll_offset + visible_lines:
+                    viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
+            elif ch in (curses.KEY_UP, ord('k')):
+                viewer_cursor_line = max(viewer_cursor_line - 1, 0)
+                # Auto-scroll if cursor goes off screen
+                if viewer_cursor_line < viewer_scroll_offset:
+                    viewer_scroll_offset = viewer_cursor_line
+            elif ch in (curses.KEY_RIGHT, ord('l')):
+                # Move cursor right
+                if viewer_cursor_line < len(lines):
+                    line_len = len(lines[viewer_cursor_line])
+                    viewer_cursor_col = min(viewer_cursor_col + 1, max(0, line_len - 1))
+            elif ch in (curses.KEY_LEFT, ord('h')):
+                if viewer_cursor_col > 0:
+                    viewer_cursor_col = max(viewer_cursor_col - 1, 0)
+                else:
+                    # Exit viewer mode on left arrow at column 0
+                    viewer_mode = False
+                    viewer_cursor_line = 0
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = 0
+
+        # Handle navigation mode
+        else:
+            if ch in (curses.KEY_DOWN, ord('j')):
+                cursor = min(cursor+1, len(visible)-1)
+                # Reset viewer state when changing files
+                viewer_cursor_line = 0
+                viewer_cursor_col = 0
+                viewer_scroll_offset = 0
+            elif ch in (curses.KEY_UP, ord('k')):
+                cursor = max(cursor-1, 0)
+                # Reset viewer state when changing files
+                viewer_cursor_line = 0
+                viewer_cursor_col = 0
+                viewer_scroll_offset = 0
+            elif ch in (curses.KEY_RIGHT, ord('l'), ord(' ')):
+                if focused.is_dir:
+                    if not focused.expanded:
+                        toggle_expand(focused)
+                    else:
+                        # move into first child if already expanded
+                        idx = cursor
+                        if idx+1 < len(visible) and visible[idx+1].depth == focused.depth+1:
+                            cursor = idx+1
+                elif focused.path.is_file():
+                    # Enter viewer mode for files
+                    viewer_mode = True
+                    viewer_cursor_line = 0
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = 0
+            elif ch in (curses.KEY_LEFT, ord('h')):
+                if focused.is_dir and focused.expanded:
                     toggle_expand(focused)
                 else:
-                    # move into first child if already expanded
-                    idx = cursor
-                    if idx+1 < len(visible) and visible[idx+1].depth == focused.depth+1:
-                        cursor = idx+1
-        elif ch in (curses.KEY_LEFT, ord('h')):
-            if focused.is_dir and focused.expanded:
-                toggle_expand(focused)
-            else:
-                # move to parent
-                cur_depth = focused.depth
-                i = cursor - 1
-                while i >= 0 and visible[i].depth >= cur_depth:
-                    i -= 1
-                if i >= 0:
-                    cursor = i
-        elif ch in (curses.KEY_ENTER, 10, 13):
-            curses.endwin()
-            open_external(focused.path)
-            stdscr = curses.initscr()
-            stdscr.keypad(True)
-            curses.curs_set(0)
-        elif ch == ord('r'):
-            # reload current dir
-            if focused.is_dir:
-                focused.loaded = False
-                focused.children = []
-                focused.load_children()
+                    # move to parent
+                    cur_depth = focused.depth
+                    i = cursor - 1
+                    while i >= 0 and visible[i].depth >= cur_depth:
+                        i -= 1
+                    if i >= 0:
+                        cursor = i
+            elif ch in (curses.KEY_ENTER, 10, 13):
+                curses.endwin()
+                open_external(focused.path)
+                stdscr = curses.initscr()
+                stdscr.keypad(True)
+                curses.curs_set(0)
+            elif ch == ord('r'):
+                # reload current dir
+                if focused.is_dir:
+                    focused.loaded = False
+                    focused.children = []
+                    focused.load_children()
 
 if __name__ == "__main__":
     curses.wrapper(main)
