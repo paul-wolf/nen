@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import curses, os, sys, subprocess, stat, signal, locale
+import curses, os, sys, subprocess, stat, signal, locale, json
 from pathlib import Path
 from tree_sitter import Language, Parser
 import tree_sitter_python
@@ -7,6 +7,7 @@ import tree_sitter_python
 locale.setlocale(locale.LC_ALL, "")
 ENC = "utf-8"
 PREVIEW_BYTES = 200_000
+STATE_FILE = Path.home() / ".cache" / "nen" / "state.json"
 
 # Tree-sitter setup
 PY_LANGUAGE = Language(tree_sitter_python.language())
@@ -85,6 +86,69 @@ def init_colors():
 def get_node_color(node_type):
     """Get color pair for a tree-sitter node type"""
     return HIGHLIGHT_MAP.get(node_type, COLOR_DEFAULT)
+
+def save_state(root_path, focused_path):
+    """Save current state to disk"""
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        state = {
+            "root": str(root_path),
+            "last_file": str(focused_path) if focused_path else None
+        }
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except Exception:
+        pass  # Silently ignore save errors
+
+def load_state(root_path):
+    """Load last viewed file for this root, if any"""
+    try:
+        if not STATE_FILE.exists():
+            return None
+        with open(STATE_FILE, "r") as f:
+            state = json.load(f)
+        # Only restore if we're in the same root directory
+        if state.get("root") == str(root_path):
+            last_file = state.get("last_file")
+            if last_file:
+                last_path = Path(last_file)
+                # Check if the file still exists and is under root
+                if last_path.exists() and last_path.is_relative_to(root_path):
+                    return last_path
+    except Exception:
+        pass
+    return None
+
+def find_node_in_tree(root, target_path):
+    """Find a node by path, expanding directories as needed. Returns (node, cursor_index) or (None, 0)"""
+    # Expand all parent directories leading to target
+    current = root
+    parts = target_path.relative_to(root.path).parts if target_path != root.path else []
+
+    for part in parts:
+        if not current.is_dir:
+            return None, 0
+        if not current.loaded:
+            current.load_children()
+        current.expanded = True
+
+        # Find child with this name
+        found = None
+        for child in current.children:
+            if child.path.name == part:
+                found = child
+                break
+        if not found:
+            return None, 0
+        current = found
+
+    # Now find the cursor index in the visible list
+    visible = build_visible(root)
+    for i, node in enumerate(visible):
+        if node.path == target_path:
+            return node, i
+
+    return None, 0
 
 class Node:
     __slots__ = ("path","is_dir","expanded","depth","children","loaded")
@@ -282,6 +346,9 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
 def main(stdscr):
     curses.curs_set(0)
     stdscr.keypad(True)
+    # Enable mouse support
+    print('\033[?1000h\033[?1002h\033[?1015h\033[?1006h', end='', flush=True)  # Enable SGR mouse mode
+    curses.mousemask(-1)  # Enable all mouse events in curses too
     init_colors()  # Initialize color pairs for syntax highlighting
     signal.signal(signal.SIGWINCH, lambda *_: None)
 
@@ -291,8 +358,13 @@ def main(stdscr):
     root.load_children()
     root.expanded = True
 
-    visible = build_visible(root)
+    # Try to restore last viewed file
+    last_file = load_state(start)
     cursor = 0
+    if last_file:
+        _, cursor = find_node_in_tree(root, last_file)
+
+    visible = build_visible(root)
     left_w = max(30, min(60, stdscr.getmaxyx()[1] // 2))
 
     # Viewer mode state
@@ -322,35 +394,97 @@ def main(stdscr):
             preview_cache[fpath] = read_preview(fpath) if fpath.is_file() else {"text": f"[{fpath.name}/]", "tree": None}
         preview = preview_cache[fpath]
 
+        # Save state whenever we're viewing a file
+        if fpath.is_file():
+            save_state(start, fpath)
+
         draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset)
 
         ch = stdscr.getch()
-        if ch in (ord('q'), 27):  # q or ESC
+
+        # Handle quit - only 'q', not ESC (ESC is used for Meta keys)
+        if ch == ord('q'):
             break
+
+        # Handle mouse events
+        if ch == curses.KEY_MOUSE:
+            try:
+                _, mx, my, _, bstate = curses.getmouse()
+
+                # Scroll wheel up
+                if bstate & curses.BUTTON4_PRESSED:
+                    if viewer_mode:
+                        viewer_scroll_offset = max(0, viewer_scroll_offset - 3)
+                        viewer_cursor_line = max(0, viewer_cursor_line - 3)
+                    else:
+                        cursor = max(cursor - 3, 0)
+                # Scroll wheel down
+                elif bstate & curses.BUTTON5_PRESSED:
+                    if viewer_mode:
+                        preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
+                        lines = preview_text.splitlines() if preview_text else []
+                        max_line = max(0, len(lines) - 1)
+                        viewer_scroll_offset = min(max_line, viewer_scroll_offset + 3)
+                        viewer_cursor_line = min(max_line, viewer_cursor_line + 3)
+                    else:
+                        cursor = min(cursor + 3, len(visible) - 1)
+                # Left click
+                elif bstate & curses.BUTTON1_CLICKED:
+                    # Click in left pane (navigation)
+                    if mx < left_w and my < len(visible):
+                        cursor = my
+                        viewer_cursor_line = 0
+                        viewer_cursor_col = 0
+                        viewer_scroll_offset = 0
+                    # Click in right pane (viewer)
+                    elif mx > left_w and viewer_mode:
+                        rcol = left_w + 1
+                        if mx >= rcol:
+                            # Move cursor to clicked position
+                            clicked_line = my + viewer_scroll_offset
+                            preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
+                            lines = preview_text.splitlines() if preview_text else []
+                            if clicked_line < len(lines):
+                                viewer_cursor_line = clicked_line
+                                viewer_cursor_col = min(mx - rcol, max(0, len(lines[clicked_line]) - 1))
+                # Double click in right pane to enter viewer mode
+                elif bstate & curses.BUTTON1_DOUBLE_CLICKED:
+                    if mx > left_w and not viewer_mode and focused.path.is_file():
+                        viewer_mode = True
+                        viewer_cursor_line = 0
+                        viewer_cursor_col = 0
+                        viewer_scroll_offset = 0
+            except:
+                pass  # Ignore mouse errors
+            continue
 
         # Handle viewer mode navigation
         if viewer_mode:
             preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
             lines = preview_text.splitlines() if preview_text else []
             max_line = max(0, len(lines) - 1)
+            visible_lines = h - 2
 
-            if ch in (curses.KEY_DOWN, ord('j')):
+            # Down: j, down-arrow, Ctrl-n
+            if ch in (curses.KEY_DOWN, ord('j'), 14):  # 14 = Ctrl-n
                 viewer_cursor_line = min(viewer_cursor_line + 1, max_line)
                 # Auto-scroll if cursor goes off screen
-                visible_lines = h - 2
                 if viewer_cursor_line >= viewer_scroll_offset + visible_lines:
                     viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
-            elif ch in (curses.KEY_UP, ord('k')):
+            # Up: k, up-arrow, Ctrl-p
+            elif ch in (curses.KEY_UP, ord('k'), 16):  # 16 = Ctrl-p
                 viewer_cursor_line = max(viewer_cursor_line - 1, 0)
                 # Auto-scroll if cursor goes off screen
                 if viewer_cursor_line < viewer_scroll_offset:
                     viewer_scroll_offset = viewer_cursor_line
-            elif ch in (curses.KEY_RIGHT, ord('l')):
+            # Right: l, right-arrow, Ctrl-f
+            elif ch in (curses.KEY_RIGHT, ord('l'), 6):  # 6 = Ctrl-f
                 # Move cursor right
                 if viewer_cursor_line < len(lines):
                     line_len = len(lines[viewer_cursor_line])
                     viewer_cursor_col = min(viewer_cursor_col + 1, max(0, line_len - 1))
-            elif ch in (curses.KEY_LEFT, ord('h')):
+            # Left: h, left-arrow, Ctrl-b
+            elif ch in (curses.KEY_LEFT, ord('h'), 2):  # 2 = Ctrl-b
                 if viewer_cursor_col > 0:
                     viewer_cursor_col = max(viewer_cursor_col - 1, 0)
                 else:
@@ -359,22 +493,57 @@ def main(stdscr):
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
+            # Ctrl-a: beginning of line
+            elif ch == 1:  # Ctrl-a
+                viewer_cursor_col = 0
+            # Ctrl-e: end of line
+            elif ch == 5:  # Ctrl-e
+                if viewer_cursor_line < len(lines):
+                    viewer_cursor_col = max(0, len(lines[viewer_cursor_line]) - 1)
+            # Ctrl-v: page down
+            elif ch == 22:  # Ctrl-v
+                viewer_cursor_line = min(viewer_cursor_line + visible_lines, max_line)
+                viewer_scroll_offset = min(viewer_scroll_offset + visible_lines, max(0, max_line - visible_lines + 1))
+            # ESC starts Meta key sequences
+            elif ch == 27:  # ESC - need to check next char
+                stdscr.nodelay(True)
+                next_ch = stdscr.getch()
+                stdscr.nodelay(False)
+                if next_ch == ord('v'):  # Meta-v: page up
+                    viewer_cursor_line = max(viewer_cursor_line - visible_lines, 0)
+                    viewer_scroll_offset = max(viewer_scroll_offset - visible_lines, 0)
+                elif next_ch == ord('<'):  # Meta-<: beginning of buffer
+                    viewer_cursor_line = 0
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = 0
+                elif next_ch == ord('>'):  # Meta->: end of buffer
+                    viewer_cursor_line = max_line
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = max(0, max_line - visible_lines + 1)
+                elif next_ch == -1:  # Just ESC alone, exit viewer mode
+                    viewer_mode = False
+                    viewer_cursor_line = 0
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = 0
 
         # Handle navigation mode
         else:
-            if ch in (curses.KEY_DOWN, ord('j')):
+            # Down: j, down-arrow, Ctrl-n
+            if ch in (curses.KEY_DOWN, ord('j'), 14):  # 14 = Ctrl-n
                 cursor = min(cursor+1, len(visible)-1)
                 # Reset viewer state when changing files
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
                 viewer_scroll_offset = 0
-            elif ch in (curses.KEY_UP, ord('k')):
+            # Up: k, up-arrow, Ctrl-p
+            elif ch in (curses.KEY_UP, ord('k'), 16):  # 16 = Ctrl-p
                 cursor = max(cursor-1, 0)
                 # Reset viewer state when changing files
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
                 viewer_scroll_offset = 0
-            elif ch in (curses.KEY_RIGHT, ord('l'), ord(' ')):
+            # Right: l, right-arrow, Ctrl-f, space
+            elif ch in (curses.KEY_RIGHT, ord('l'), ord(' '), 6):  # 6 = Ctrl-f
                 if focused.is_dir:
                     if not focused.expanded:
                         toggle_expand(focused)
@@ -389,7 +558,8 @@ def main(stdscr):
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
-            elif ch in (curses.KEY_LEFT, ord('h')):
+            # Left: h, left-arrow, Ctrl-b
+            elif ch in (curses.KEY_LEFT, ord('h'), 2):  # 2 = Ctrl-b
                 if focused.is_dir and focused.expanded:
                     toggle_expand(focused)
                 else:
@@ -400,6 +570,33 @@ def main(stdscr):
                         i -= 1
                     if i >= 0:
                         cursor = i
+            # Ctrl-v: page down
+            elif ch == 22:  # Ctrl-v
+                cursor = min(cursor + (h - 2), len(visible) - 1)
+                viewer_cursor_line = 0
+                viewer_cursor_col = 0
+                viewer_scroll_offset = 0
+            # ESC starts Meta key sequences
+            elif ch == 27:  # ESC - check next char
+                stdscr.nodelay(True)
+                next_ch = stdscr.getch()
+                stdscr.nodelay(False)
+                if next_ch == ord('v'):  # Meta-v: page up
+                    cursor = max(cursor - (h - 2), 0)
+                    viewer_cursor_line = 0
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = 0
+                elif next_ch == ord('<'):  # Meta-<: beginning
+                    cursor = 0
+                    viewer_cursor_line = 0
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = 0
+                elif next_ch == ord('>'):  # Meta->: end
+                    cursor = len(visible) - 1
+                    viewer_cursor_line = 0
+                    viewer_cursor_col = 0
+                    viewer_scroll_offset = 0
+                # else: ESC alone does nothing in nav mode
             elif ch in (curses.KEY_ENTER, 10, 13):
                 curses.endwin()
                 open_external(focused.path)
