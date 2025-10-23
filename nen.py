@@ -4,6 +4,7 @@ from pathlib import Path
 from tree_sitter import Language, Parser
 import tree_sitter_python
 import jedi
+from thefuzz import fuzz
 
 locale.setlocale(locale.LC_ALL, "")
 ENC = "utf-8"
@@ -191,6 +192,67 @@ def jump_to_definition(file_path, line_num, col_num):
         pass
     return None
 
+def collect_all_files(root_path):
+    """Recursively collect all file paths under root, skipping common ignore dirs"""
+    # Directories to skip
+    ignore_dirs = {
+        '.git', '.svn', '.hg',
+        'node_modules', '__pycache__', '.pytest_cache',
+        'venv', '.venv', 'env', '.env', 'virtualenv',
+        '.tox', '.mypy_cache', '.cache',
+        'build', 'dist', '.eggs', '*.egg-info',
+        '.idea', '.vscode',
+        'target',  # Rust/Java
+    }
+
+    files = []
+    try:
+        def should_skip(path):
+            """Check if any part of the path matches ignore patterns"""
+            parts = path.parts
+            return any(part in ignore_dirs or part.startswith('.') and part not in {'.', '..'}
+                      for part in parts)
+
+        for item in root_path.rglob('*'):
+            if item.is_file() and not should_skip(item.relative_to(root_path)):
+                files.append(item)
+    except Exception:
+        pass
+    return files
+
+def fuzzy_search_files(query, files, root_path, limit=20):
+    """Fast substring search for files"""
+    if not query:
+        return []
+
+    query_lower = query.lower()
+    scored = []
+
+    for f in files:
+        # Get relative path for display
+        try:
+            rel_path = f.relative_to(root_path)
+        except:
+            rel_path = f
+
+        rel_str = str(rel_path)
+        rel_lower = rel_str.lower()
+        name_lower = f.name.lower()
+
+        # Simple scoring: prioritize filename matches over path matches
+        if query_lower in name_lower:
+            # Exact substring in filename
+            score = 100 + (100 - name_lower.index(query_lower))  # Earlier match = higher score
+            scored.append((score, f, rel_str))
+        elif query_lower in rel_lower:
+            # Substring in full path
+            score = 50
+            scored.append((score, f, rel_str))
+
+    # Sort by score descending
+    scored.sort(reverse=True, key=lambda x: x[0])
+    return scored[:limit]
+
 class Node:
     __slots__ = ("path","is_dir","expanded","depth","children","loaded")
     def __init__(self, path: Path, depth=0):
@@ -317,6 +379,48 @@ def render_highlighted_line(stdscr, y, x, line_text, max_width, tree, line_num, 
             stdscr.addstr(y, col, char)
         col += 1
 
+def draw_file_search_popup(stdscr, query, matches, selected_idx):
+    """Draw the file search popup overlay"""
+    h, w = stdscr.getmaxyx()
+
+    # Popup dimensions
+    popup_height = min(15, h - 4)
+    popup_width = min(80, w - 4)
+    popup_y = 2
+    popup_x = (w - popup_width) // 2
+
+    # Draw popup background box
+    for y in range(popup_y, popup_y + popup_height):
+        stdscr.addstr(y, popup_x, " " * popup_width, curses.A_REVERSE)
+
+    # Draw border
+    stdscr.addstr(popup_y, popup_x, "┌" + "─" * (popup_width - 2) + "┐", curses.A_REVERSE)
+    stdscr.addstr(popup_y + popup_height - 1, popup_x, "└" + "─" * (popup_width - 2) + "┘", curses.A_REVERSE)
+
+    # Draw title and search query
+    title = " Find File "
+    stdscr.addstr(popup_y, popup_x + (popup_width - len(title)) // 2, title, curses.A_REVERSE | curses.A_BOLD)
+
+    query_line = f"> {query}_"
+    stdscr.addstr(popup_y + 1, popup_x + 2, query_line[:popup_width - 4], curses.A_REVERSE)
+
+    # Draw separator
+    stdscr.addstr(popup_y + 2, popup_x, "├" + "─" * (popup_width - 2) + "┤", curses.A_REVERSE)
+
+    # Draw matches
+    max_results = popup_height - 4
+    for i, (score, path, rel_str) in enumerate(matches[:max_results]):
+        y = popup_y + 3 + i
+        if i == selected_idx:
+            stdscr.addstr(y, popup_x + 2, f"▸ {rel_str}"[:popup_width - 4], curses.A_REVERSE | curses.A_BOLD)
+        else:
+            stdscr.addstr(y, popup_x + 2, f"  {rel_str}"[:popup_width - 4], curses.A_REVERSE)
+
+    # Show count
+    if matches:
+        count_text = f" {len(matches)} matches "
+        stdscr.addstr(popup_y + popup_height - 1, popup_x + popup_width - len(count_text) - 1, count_text, curses.A_REVERSE)
+
 def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None):
     h, w = stdscr.getmaxyx()
     stdscr.erase()
@@ -415,6 +519,9 @@ def main(stdscr):
     visible = build_visible(root)
     left_w = max(30, min(60, stdscr.getmaxyx()[1] // 2))
 
+    # Lazy-load file list for search (only when needed)
+    all_files = None
+
     # Viewer mode state
     viewer_mode = False  # False = navigation mode, True = viewer mode
     viewer_cursor_line = 0  # Line number in the file
@@ -424,6 +531,12 @@ def main(stdscr):
     # Jump stack for jump-to-definition and jump-back
     # Each entry: (file_path, line, col, nav_cursor_pos)
     jump_stack = []
+
+    # File search mode state
+    search_mode = False
+    search_query = ""
+    search_matches = []
+    search_selected = 0
 
     preview_cache = {}
     focused_path = visible[cursor].path if visible else start
@@ -452,7 +565,43 @@ def main(stdscr):
 
         draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack)
 
+        # Draw search popup if in search mode
+        if search_mode:
+            draw_file_search_popup(stdscr, search_query, search_matches, search_selected)
+            stdscr.refresh()
+
         ch = stdscr.getch()
+
+        # Handle search mode
+        if search_mode:
+            if ch == 27:  # ESC - exit search
+                search_mode = False
+                search_query = ""
+                search_matches = []
+                search_selected = 0
+            elif ch in (curses.KEY_ENTER, 10, 13):  # Enter - select file
+                if search_matches and search_selected < len(search_matches):
+                    selected_path = search_matches[search_selected][1]
+                    _, cursor = find_node_in_tree(root, selected_path)
+                    visible = build_visible(root)
+                    search_mode = False
+                    search_query = ""
+                    search_matches = []
+                    search_selected = 0
+            elif ch in (curses.KEY_UP, 16):  # Up / Ctrl-p
+                search_selected = max(0, search_selected - 1)
+            elif ch in (curses.KEY_DOWN, 14):  # Down / Ctrl-n
+                search_selected = min(len(search_matches) - 1, search_selected + 1)
+            elif ch == curses.KEY_BACKSPACE or ch == 127:  # Backspace
+                if search_query:
+                    search_query = search_query[:-1]
+                    search_matches = fuzzy_search_files(search_query, all_files, start)
+                    search_selected = 0
+            elif 32 <= ch <= 126:  # Printable characters
+                search_query += chr(ch)
+                search_matches = fuzzy_search_files(search_query, all_files, start)
+                search_selected = 0
+            continue
 
         # Handle quit - only 'q', not ESC (ESC is used for Meta keys)
         if ch == ord('q'):
@@ -630,8 +779,17 @@ def main(stdscr):
 
         # Handle navigation mode
         else:
+            # p: Enter file search mode
+            if ch == ord('p'):
+                # Lazy-load file list on first search
+                if all_files is None:
+                    all_files = collect_all_files(start)
+                search_mode = True
+                search_query = ""
+                search_matches = []
+                search_selected = 0
             # Down: j, down-arrow, Ctrl-n
-            if ch in (curses.KEY_DOWN, ord('j'), 14):  # 14 = Ctrl-n
+            elif ch in (curses.KEY_DOWN, ord('j'), 14):  # 14 = Ctrl-n
                 cursor = min(cursor+1, len(visible)-1)
                 # Reset viewer state when changing files
                 viewer_cursor_line = 0
