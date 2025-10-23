@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import curses, os, sys, subprocess, stat, signal, locale, json
+import curses, os, sys, subprocess, stat, signal, locale, json, threading
 from pathlib import Path
 from tree_sitter import Language, Parser
 import tree_sitter_python
@@ -192,33 +192,53 @@ def jump_to_definition(file_path, line_num, col_num):
         pass
     return None
 
-def collect_all_files(root_path):
-    """Recursively collect all file paths under root, skipping common ignore dirs"""
-    # Directories to skip
-    ignore_dirs = {
-        '.git', '.svn', '.hg',
-        'node_modules', '__pycache__', '.pytest_cache',
-        'venv', '.venv', 'env', '.env', 'virtualenv',
-        '.tox', '.mypy_cache', '.cache',
-        'build', 'dist', '.eggs', '*.egg-info',
-        '.idea', '.vscode',
-        'target',  # Rust/Java
-    }
+class BackgroundFileCollector:
+    """Collect files in background thread"""
+    def __init__(self, root_path):
+        self.root_path = root_path
+        self.files = []
+        self.is_collecting = True
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._collect, daemon=True)
+        self.thread.start()
 
-    files = []
-    try:
+    def _collect(self):
+        """Background collection worker"""
+        # Directories to skip
+        ignore_dirs = {
+            '.git', '.svn', '.hg',
+            'node_modules', '__pycache__', '.pytest_cache',
+            'venv', '.venv', 'env', '.env', 'virtualenv',
+            '.tox', '.mypy_cache', '.cache',
+            'build', 'dist', '.eggs', '*.egg-info',
+            '.idea', '.vscode',
+            'target',  # Rust/Java
+        }
+
         def should_skip(path):
             """Check if any part of the path matches ignore patterns"""
             parts = path.parts
             return any(part in ignore_dirs or part.startswith('.') and part not in {'.', '..'}
                       for part in parts)
 
-        for item in root_path.rglob('*'):
-            if item.is_file() and not should_skip(item.relative_to(root_path)):
-                files.append(item)
-    except Exception:
-        pass
-    return files
+        try:
+            for item in self.root_path.rglob('*'):
+                if item.is_file() and not should_skip(item.relative_to(self.root_path)):
+                    with self.lock:
+                        self.files.append(item)
+        except Exception:
+            pass
+        finally:
+            self.is_collecting = False
+
+    def get_files(self):
+        """Get current list of collected files (thread-safe)"""
+        with self.lock:
+            return self.files.copy()
+
+    def is_done(self):
+        """Check if collection is complete"""
+        return not self.is_collecting
 
 def fuzzy_search_files(query, files, root_path, limit=20):
     """Fast substring search for files"""
@@ -519,8 +539,8 @@ def main(stdscr):
     visible = build_visible(root)
     left_w = max(30, min(60, stdscr.getmaxyx()[1] // 2))
 
-    # Lazy-load file list for search (only when needed)
-    all_files = None
+    # Start background file collection for search
+    file_collector = BackgroundFileCollector(start)
 
     # Viewer mode state
     viewer_mode = False  # False = navigation mode, True = viewer mode
@@ -595,11 +615,11 @@ def main(stdscr):
             elif ch == curses.KEY_BACKSPACE or ch == 127:  # Backspace
                 if search_query:
                     search_query = search_query[:-1]
-                    search_matches = fuzzy_search_files(search_query, all_files, start)
+                    search_matches = fuzzy_search_files(search_query, file_collector.get_files(), start)
                     search_selected = 0
             elif 32 <= ch <= 126:  # Printable characters
                 search_query += chr(ch)
-                search_matches = fuzzy_search_files(search_query, all_files, start)
+                search_matches = fuzzy_search_files(search_query, file_collector.get_files(), start)
                 search_selected = 0
             continue
 
@@ -781,9 +801,6 @@ def main(stdscr):
         else:
             # p: Enter file search mode
             if ch == ord('p'):
-                # Lazy-load file list on first search
-                if all_files is None:
-                    all_files = collect_all_files(start)
                 search_mode = True
                 search_query = ""
                 search_matches = []
