@@ -506,11 +506,11 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
         preview_text = preview_data.get("text", "") if isinstance(preview_data, dict) else preview_data
         total_lines = len(preview_text.splitlines()) if preview_text else 0
         pos_info = f" L{viewer_cursor_line + 1}:{viewer_cursor_col + 1}/{total_lines} "
-        status_left = f" ↑/↓ move  d jump  b back{jump_info}  ← exit  q quit "
+        status_left = f" ^n/^p move  ^a/^e line  ^v page  d jump  b back{jump_info}  ← exit  q quit "
         # Right-align position info
         status = status_left + pos_info.rjust(w - len(status_left) - 1)
     else:
-        status = " ↑/↓ move  ← collapse  → expand/view  Enter open  q quit "
+        status = " ^n/^p move  → expand  ← collapse  p find  Enter open  q quit "
     stdscr.addnstr(h-1, 0, status[:w-1].ljust(w-1), w-1, curses.A_REVERSE)
 
     stdscr.refresh()
@@ -887,6 +887,10 @@ def main(stdscr):
                     focused.children = []
                     focused.load_children()
 
-if __name__ == "__main__":
+def main_wrapper():
+    """Entry point for installed script"""
     curses.wrapper(main)
+
+if __name__ == "__main__":
+    main_wrapper()
 
