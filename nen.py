@@ -5,6 +5,8 @@ from tree_sitter import Language, Parser
 import tree_sitter_python
 import jedi
 from thefuzz import fuzz
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
 
 locale.setlocale(locale.LC_ALL, "")
 ENC = "utf-8"
@@ -262,6 +264,48 @@ class BackgroundFileCollector:
         """Check if collection is complete"""
         return not self.is_collecting
 
+class FileSystemWatcher:
+    """Watch filesystem for changes and queue events"""
+    def __init__(self, root_path):
+        self.root_path = root_path
+        self.events = []
+        self.lock = threading.Lock()
+        self.observer = Observer()
+        self.handler = self._create_handler()
+        self.observer.schedule(self.handler, str(root_path), recursive=True)
+        self.observer.start()
+
+    def _create_handler(self):
+        """Create an event handler that queues filesystem events"""
+        watcher = self
+
+        class Handler(FileSystemEventHandler):
+            def on_any_event(self, event):
+                # Skip directory events for now - we'll handle via file events
+                if event.is_directory:
+                    return
+
+                with watcher.lock:
+                    watcher.events.append({
+                        'type': event.event_type,
+                        'src_path': Path(event.src_path),
+                        'dest_path': Path(event.dest_path) if hasattr(event, 'dest_path') else None
+                    })
+
+        return Handler()
+
+    def get_events(self):
+        """Get and clear pending events (thread-safe)"""
+        with self.lock:
+            events = self.events.copy()
+            self.events.clear()
+            return events
+
+    def stop(self):
+        """Stop watching"""
+        self.observer.stop()
+        self.observer.join()
+
 def fuzzy_search_files(query, files, root_path, limit=20):
     """Fast substring search for files"""
     if not query:
@@ -294,6 +338,15 @@ def fuzzy_search_files(query, files, root_path, limit=20):
     # Sort by score descending
     scored.sort(reverse=True, key=lambda x: x[0])
     return scored[:limit]
+
+def copy_to_clipboard(text):
+    """Copy text to clipboard using pbcopy (macOS)"""
+    try:
+        process = subprocess.Popen(['pbcopy'], stdin=subprocess.PIPE, close_fds=True)
+        process.communicate(input=text.encode('utf-8'))
+        return True
+    except Exception:
+        return False
 
 class Node:
     __slots__ = ("path","is_dir","expanded","depth","children","loaded")
@@ -470,12 +523,17 @@ def draw_file_content_search_input(stdscr, query):
     stdscr.addnstr(h - 1, 0, search_line[:w-1].ljust(w-1), w-1, curses.A_REVERSE)
     stdscr.refresh()
 
-def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None, file_search_matches=None, file_search_current_idx=-1, file_search_query=""):
+def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None, file_search_matches=None, file_search_current_idx=-1, file_search_query="", focused_path=None):
     h, w = stdscr.getmaxyx()
     stdscr.erase()
     file_search_matches = file_search_matches or []
-    # left pane
-    max_rows = h - 1
+
+    # Draw header row at top
+    header_text = f" {focused_path}" if focused_path else " nen"
+    stdscr.addnstr(0, 0, header_text[:w-1].ljust(w-1), w-1, curses.A_REVERSE)
+
+    # left pane - starts at row 1
+    max_rows = h - 2  # Reserve space for header (row 0) and status bar (row h-1)
     for i, n in enumerate(nodes[:max_rows]):
         sel = (i == cursor_idx)
         prefix = "  " * n.depth
@@ -486,12 +544,12 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
         line = prefix + marker + name
         if sel and not viewer_mode:  # Only highlight in navigation mode
             stdscr.attron(curses.A_REVERSE)
-        stdscr.addnstr(i, 0, line, left_w-1)
+        stdscr.addnstr(i + 1, 0, line, left_w-1)  # +1 to start below header
         if sel and not viewer_mode:
             stdscr.attroff(curses.A_REVERSE)
 
-    # vertical divider
-    for y in range(h - 1):
+    # vertical divider - starts at row 1
+    for y in range(1, h - 1):  # Skip header row
         if left_w < w:
             stdscr.addch(y, left_w, "│")
 
@@ -504,14 +562,14 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
 
         # render preview text
         lines = preview_text.splitlines() if preview_text else []
-        visible_lines = h - 2  # Reserve space for status bar
+        visible_lines = h - 3  # Reserve space for header and status bar
 
         # Apply scroll offset
         display_start = viewer_scroll_offset
         display_end = min(viewer_scroll_offset + visible_lines, len(lines))
 
         for i in range(display_start, display_end):
-            screen_row = i - viewer_scroll_offset
+            screen_row = i - viewer_scroll_offset + 1  # +1 to start below header
             try:
                 render_highlighted_line(stdscr, screen_row, rcol, lines[i], w - rcol - 1, tree, i, source_bytes)
             except Exception:
@@ -536,7 +594,7 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
 
         # Show cursor in viewer mode
         if viewer_mode and viewer_cursor_line >= display_start and viewer_cursor_line < display_end:
-            cursor_screen_row = viewer_cursor_line - viewer_scroll_offset
+            cursor_screen_row = viewer_cursor_line - viewer_scroll_offset + 1  # +1 for header
             cursor_screen_col = rcol + viewer_cursor_col
             if cursor_screen_col < w:
                 try:
@@ -555,15 +613,15 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
         # Add search info to status
         if file_search_query:
             match_info = f" /{file_search_query}/ [{file_search_current_idx + 1}/{len(file_search_matches)}] " if file_search_matches else f" /{file_search_query}/ [0/0] "
-            status_left = f" / search  * word  n/N next/prev  d jump  b back{jump_info}  ← exit  q quit "
+            status_left = f" / search  * word  n/N next/prev  y copy  d jump  b back{jump_info}  ← exit  q quit "
             # Right-align position and search info
             status = status_left + match_info + pos_info.rjust(w - len(status_left) - len(match_info) - 1)
         else:
-            status_left = f" / search  * word  ^n/^p move  ^a/^e line  ^v page  d jump  b back{jump_info}  ← exit  q quit "
+            status_left = f" / search  * word  ^n/^p move  ^a/^e line  ^v page  y copy  d jump  b back{jump_info}  ← exit  q quit "
             # Right-align position info
             status = status_left + pos_info.rjust(w - len(status_left) - 1)
     else:
-        status = " ^n/^p move  → expand  ← collapse  p find  Enter open  q quit "
+        status = " ^n/^p move  → expand  ← collapse  p find  y copy  Enter open  q quit "
     stdscr.addnstr(h-1, 0, status[:w-1].ljust(w-1), w-1, curses.A_REVERSE)
 
     stdscr.refresh()
@@ -595,6 +653,9 @@ def main(stdscr):
     # Start background file collection for search
     file_collector = BackgroundFileCollector(start)
 
+    # Start filesystem watcher
+    fs_watcher = FileSystemWatcher(start)
+
     # Viewer mode state
     viewer_mode = False  # False = navigation mode, True = viewer mode
     viewer_cursor_line = 0  # Line number in the file
@@ -624,6 +685,47 @@ def main(stdscr):
     while True:
         h, w = stdscr.getmaxyx()
         left_w = max(20, min(30, w // 4))
+
+        # Process filesystem events
+        fs_events = fs_watcher.get_events()
+        for event in fs_events:
+            event_type = event['type']
+            src_path = event['src_path']
+
+            # Invalidate preview cache for affected files
+            if event_type in ('modified', 'created'):
+                if src_path in preview_cache:
+                    del preview_cache[src_path]
+            elif event_type == 'deleted':
+                if src_path in preview_cache:
+                    del preview_cache[src_path]
+            elif event_type == 'moved':
+                dest_path = event['dest_path']
+                if src_path in preview_cache:
+                    del preview_cache[src_path]
+                if dest_path and dest_path in preview_cache:
+                    del preview_cache[dest_path]
+
+            # Reload parent directory to update tree
+            try:
+                parent = src_path.parent
+                # Find the parent node in the tree
+                def find_and_reload_node(node, target_path):
+                    if node.path == target_path and node.is_dir:
+                        node.loaded = False
+                        node.children = []
+                        node.load_children()
+                        return True
+                    if node.is_dir and node.expanded:
+                        for child in node.children:
+                            if find_and_reload_node(child, target_path):
+                                return True
+                    return False
+
+                find_and_reload_node(root, parent)
+            except Exception:
+                pass
+
         # Ensure cursor within bounds
         visible = build_visible(root)
         if not visible:
@@ -642,7 +744,7 @@ def main(stdscr):
         if fpath.is_file():
             save_state(start, fpath)
 
-        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack, file_search_matches, file_search_current_idx, file_search_query)
+        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack, file_search_matches, file_search_current_idx, file_search_query, fpath)
 
         # Draw search popup if in file search mode
         if search_mode:
@@ -679,8 +781,8 @@ def main(stdscr):
                         # Ensure visible
                         if viewer_cursor_line < viewer_scroll_offset:
                             viewer_scroll_offset = viewer_cursor_line
-                        elif viewer_cursor_line >= viewer_scroll_offset + (h - 2):
-                            viewer_scroll_offset = viewer_cursor_line - (h - 2) + 1
+                        elif viewer_cursor_line >= viewer_scroll_offset + (h - 3):
+                            viewer_scroll_offset = viewer_cursor_line - (h - 3) + 1
                 else:
                     file_search_mode = False
             elif 32 <= ch <= 126:  # Printable characters
@@ -696,8 +798,8 @@ def main(stdscr):
                     # Ensure visible
                     if viewer_cursor_line < viewer_scroll_offset:
                         viewer_scroll_offset = viewer_cursor_line
-                    elif viewer_cursor_line >= viewer_scroll_offset + (h - 2):
-                        viewer_scroll_offset = viewer_cursor_line - (h - 2) + 1
+                    elif viewer_cursor_line >= viewer_scroll_offset + (h - 3):
+                        viewer_scroll_offset = viewer_cursor_line - (h - 3) + 1
             continue
 
         # Handle file search mode (for finding files)
@@ -759,18 +861,18 @@ def main(stdscr):
                         cursor = min(cursor + 3, len(visible) - 1)
                 # Left click
                 elif bstate & curses.BUTTON1_CLICKED:
-                    # Click in left pane (navigation)
-                    if mx < left_w and my < len(visible):
-                        cursor = my
+                    # Click in left pane (navigation) - account for header at row 0
+                    if mx < left_w and my > 0 and my - 1 < len(visible):
+                        cursor = my - 1  # -1 to account for header row
                         viewer_cursor_line = 0
                         viewer_cursor_col = 0
                         viewer_scroll_offset = 0
                     # Click in right pane (viewer)
-                    elif mx > left_w and viewer_mode:
+                    elif mx > left_w and viewer_mode and my > 0:  # Skip header row
                         rcol = left_w + 1
                         if mx >= rcol:
                             # Move cursor to clicked position
-                            clicked_line = my + viewer_scroll_offset
+                            clicked_line = (my - 1) + viewer_scroll_offset  # -1 for header
                             preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
                             lines = preview_text.splitlines() if preview_text else []
                             if clicked_line < len(lines):
@@ -792,7 +894,7 @@ def main(stdscr):
             preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
             lines = preview_text.splitlines() if preview_text else []
             max_line = max(0, len(lines) - 1)
-            visible_lines = h - 2
+            visible_lines = h - 3  # Account for header and status bar
 
             # Down: j, down-arrow, Ctrl-n
             if ch in (curses.KEY_DOWN, ord('j'), 14):  # 14 = Ctrl-n
@@ -916,6 +1018,9 @@ def main(stdscr):
                         viewer_scroll_offset = viewer_cursor_line
                     elif viewer_cursor_line >= viewer_scroll_offset + visible_lines:
                         viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
+            # y: Copy full path to clipboard
+            elif ch == ord('y'):
+                copy_to_clipboard(str(fpath))
             # d: Jump to definition
             elif ch == ord('d') and fpath.suffix == '.py':
                 # Get word under cursor
@@ -980,6 +1085,9 @@ def main(stdscr):
                 search_query = ""
                 search_matches = []
                 search_selected = 0
+            # y: Copy full path to clipboard
+            elif ch == ord('y'):
+                copy_to_clipboard(str(focused.path))
             # Down: j, down-arrow, Ctrl-n
             elif ch in (curses.KEY_DOWN, ord('j'), 14):  # 14 = Ctrl-n
                 cursor = min(cursor+1, len(visible)-1)
@@ -1039,7 +1147,7 @@ def main(stdscr):
                         file_search_current_idx = -1
             # Ctrl-v: page down
             elif ch == 22:  # Ctrl-v
-                cursor = min(cursor + (h - 2), len(visible) - 1)
+                cursor = min(cursor + (h - 3), len(visible) - 1)
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
                 viewer_scroll_offset = 0
@@ -1054,7 +1162,7 @@ def main(stdscr):
                 next_ch = stdscr.getch()
                 stdscr.nodelay(False)
                 if next_ch == ord('v'):  # Meta-v: page up
-                    cursor = max(cursor - (h - 2), 0)
+                    cursor = max(cursor - (h - 3), 0)
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
@@ -1096,6 +1204,9 @@ def main(stdscr):
                     focused.loaded = False
                     focused.children = []
                     focused.load_children()
+
+    # Cleanup
+    fs_watcher.stop()
 
 def main_wrapper():
     """Entry point for installed script"""

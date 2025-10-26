@@ -12,7 +12,8 @@ dependencies = [
     "tree-sitter (>=0.25.2,<0.26.0)",
     "tree-sitter-python (>=0.25.0,<0.26.0)",
     "jedi (>=0.19.2,<0.20.0)",
-    "thefuzz (>=0.22.1,<0.23.0)"
+    "thefuzz (>=0.22.1,<0.23.0)",
+    "watchdog (>=5.0.3,<6.0.0)"
 ]
 
 [project.scripts]
