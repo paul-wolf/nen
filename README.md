@@ -3,11 +3,6 @@
 A fast terminal-based file browser and code navigation tool.
 
 
-* Add search
-* Add observe fs and update view
-* Add call up $EDITOR
-* Refresh view when resizing window 
-
 ## Features
 
 - Tree-based file navigation with emacs keybindings
