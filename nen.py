@@ -592,6 +592,10 @@ def main(stdscr):
 
         ch = stdscr.getch()
 
+        # Handle window resize
+        if ch == curses.KEY_RESIZE:
+            continue
+
         # Handle search mode
         if search_mode:
             if ch == 27:  # ESC - exit search
