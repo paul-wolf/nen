@@ -173,6 +173,28 @@ def get_word_under_cursor(line_text, col):
 
     return line_text[start:end]
 
+def find_matches_in_text(text, pattern, case_sensitive=False):
+    """Find all occurrences of pattern in text. Returns list of (line_num, col) tuples."""
+    if not pattern:
+        return []
+
+    matches = []
+    lines = text.splitlines() if text else []
+
+    search_pattern = pattern if case_sensitive else pattern.lower()
+
+    for line_num, line in enumerate(lines):
+        search_line = line if case_sensitive else line.lower()
+        col = 0
+        while True:
+            pos = search_line.find(search_pattern, col)
+            if pos == -1:
+                break
+            matches.append((line_num, pos))
+            col = pos + 1  # Continue searching after this match
+
+    return matches
+
 def jump_to_definition(file_path, line_num, col_num):
     """Use jedi to find definition. Returns (target_path, target_line, target_col) or None"""
     try:
@@ -441,9 +463,17 @@ def draw_file_search_popup(stdscr, query, matches, selected_idx):
         count_text = f" {len(matches)} matches "
         stdscr.addstr(popup_y + popup_height - 1, popup_x + popup_width - len(count_text) - 1, count_text, curses.A_REVERSE)
 
-def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None):
+def draw_file_content_search_input(stdscr, query):
+    """Draw the search input at the bottom of the screen"""
+    h, w = stdscr.getmaxyx()
+    search_line = f"/{query}_"
+    stdscr.addnstr(h - 1, 0, search_line[:w-1].ljust(w-1), w-1, curses.A_REVERSE)
+    stdscr.refresh()
+
+def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None, file_search_matches=None, file_search_current_idx=-1, file_search_query=""):
     h, w = stdscr.getmaxyx()
     stdscr.erase()
+    file_search_matches = file_search_matches or []
     # left pane
     max_rows = h - 1
     for i, n in enumerate(nodes[:max_rows]):
@@ -489,6 +519,21 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
                 safe_line = lines[i].replace('\0', '�')
                 stdscr.addnstr(screen_row, rcol, safe_line, w - rcol - 1)
 
+            # Highlight search matches on this line
+            if file_search_query:
+                for match_idx, (match_line, match_col) in enumerate(file_search_matches):
+                    if match_line == i:
+                        match_screen_col = rcol + match_col
+                        match_len = len(file_search_query)
+                        # Ensure we don't go off screen
+                        if match_screen_col + match_len <= w:
+                            # Highlight current match differently
+                            attr = curses.A_REVERSE | curses.A_BOLD if match_idx == file_search_current_idx else curses.A_UNDERLINE
+                            try:
+                                stdscr.chgat(screen_row, match_screen_col, match_len, attr)
+                            except:
+                                pass
+
         # Show cursor in viewer mode
         if viewer_mode and viewer_cursor_line >= display_start and viewer_cursor_line < display_end:
             cursor_screen_row = viewer_cursor_line - viewer_scroll_offset
@@ -506,9 +551,17 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
         preview_text = preview_data.get("text", "") if isinstance(preview_data, dict) else preview_data
         total_lines = len(preview_text.splitlines()) if preview_text else 0
         pos_info = f" L{viewer_cursor_line + 1}:{viewer_cursor_col + 1}/{total_lines} "
-        status_left = f" ^n/^p move  ^a/^e line  ^v page  d jump  b back{jump_info}  ← exit  q quit "
-        # Right-align position info
-        status = status_left + pos_info.rjust(w - len(status_left) - 1)
+
+        # Add search info to status
+        if file_search_query:
+            match_info = f" /{file_search_query}/ [{file_search_current_idx + 1}/{len(file_search_matches)}] " if file_search_matches else f" /{file_search_query}/ [0/0] "
+            status_left = f" / search  * word  n/N next/prev  d jump  b back{jump_info}  ← exit  q quit "
+            # Right-align position and search info
+            status = status_left + match_info + pos_info.rjust(w - len(status_left) - len(match_info) - 1)
+        else:
+            status_left = f" / search  * word  ^n/^p move  ^a/^e line  ^v page  d jump  b back{jump_info}  ← exit  q quit "
+            # Right-align position info
+            status = status_left + pos_info.rjust(w - len(status_left) - 1)
     else:
         status = " ^n/^p move  → expand  ← collapse  p find  Enter open  q quit "
     stdscr.addnstr(h-1, 0, status[:w-1].ljust(w-1), w-1, curses.A_REVERSE)
@@ -552,11 +605,17 @@ def main(stdscr):
     # Each entry: (file_path, line, col, nav_cursor_pos)
     jump_stack = []
 
-    # File search mode state
+    # File search mode state (for finding files)
     search_mode = False
     search_query = ""
     search_matches = []
     search_selected = 0
+
+    # In-file search state (for searching within file content)
+    file_search_mode = False
+    file_search_query = ""
+    file_search_matches = []  # List of (line_num, col) tuples
+    file_search_current_idx = -1  # Current match index
 
     preview_cache = {}
     focused_path = visible[cursor].path if visible else start
@@ -583,12 +642,16 @@ def main(stdscr):
         if fpath.is_file():
             save_state(start, fpath)
 
-        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack)
+        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack, file_search_matches, file_search_current_idx, file_search_query)
 
-        # Draw search popup if in search mode
+        # Draw search popup if in file search mode
         if search_mode:
             draw_file_search_popup(stdscr, search_query, search_matches, search_selected)
             stdscr.refresh()
+
+        # Draw file content search input if in that mode
+        if file_search_mode:
+            draw_file_content_search_input(stdscr, file_search_query)
 
         ch = stdscr.getch()
 
@@ -596,7 +659,48 @@ def main(stdscr):
         if ch == curses.KEY_RESIZE:
             continue
 
-        # Handle search mode
+        # Handle file content search mode (typing search query)
+        if file_search_mode:
+            if ch == 27:  # ESC - exit search mode
+                file_search_mode = False
+            elif ch in (curses.KEY_ENTER, 10, 13):  # Enter - finish entering query
+                file_search_mode = False
+            elif ch == curses.KEY_BACKSPACE or ch == 127:  # Backspace
+                if file_search_query:
+                    file_search_query = file_search_query[:-1]
+                    preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
+                    file_search_matches = find_matches_in_text(preview_text, file_search_query)
+                    file_search_current_idx = 0 if file_search_matches else -1
+                    # Jump to first match
+                    if file_search_matches:
+                        match_line, match_col = file_search_matches[0]
+                        viewer_cursor_line = match_line
+                        viewer_cursor_col = match_col
+                        # Ensure visible
+                        if viewer_cursor_line < viewer_scroll_offset:
+                            viewer_scroll_offset = viewer_cursor_line
+                        elif viewer_cursor_line >= viewer_scroll_offset + (h - 2):
+                            viewer_scroll_offset = viewer_cursor_line - (h - 2) + 1
+                else:
+                    file_search_mode = False
+            elif 32 <= ch <= 126:  # Printable characters
+                file_search_query += chr(ch)
+                preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
+                file_search_matches = find_matches_in_text(preview_text, file_search_query)
+                file_search_current_idx = 0 if file_search_matches else -1
+                # Jump to first match
+                if file_search_matches:
+                    match_line, match_col = file_search_matches[0]
+                    viewer_cursor_line = match_line
+                    viewer_cursor_col = match_col
+                    # Ensure visible
+                    if viewer_cursor_line < viewer_scroll_offset:
+                        viewer_scroll_offset = viewer_cursor_line
+                    elif viewer_cursor_line >= viewer_scroll_offset + (h - 2):
+                        viewer_scroll_offset = viewer_cursor_line - (h - 2) + 1
+            continue
+
+        # Handle file search mode (for finding files)
         if search_mode:
             if ch == 27:  # ESC - exit search
                 search_mode = False
@@ -718,6 +822,11 @@ def main(stdscr):
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
+                    # Clear search state
+                    file_search_mode = False
+                    file_search_query = ""
+                    file_search_matches = []
+                    file_search_current_idx = -1
             # Ctrl-a: beginning of line
             elif ch == 1:  # Ctrl-a
                 viewer_cursor_col = 0
@@ -745,6 +854,63 @@ def main(stdscr):
                     # Position viewer cursor
                     viewer_cursor_line = prev_line
                     viewer_cursor_col = prev_col
+                    # Ensure visible
+                    if viewer_cursor_line < viewer_scroll_offset:
+                        viewer_scroll_offset = viewer_cursor_line
+                    elif viewer_cursor_line >= viewer_scroll_offset + visible_lines:
+                        viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
+            # /: Start search
+            elif ch == ord('/'):
+                file_search_mode = True
+                file_search_query = ""
+                file_search_matches = []
+                file_search_current_idx = -1
+            # *: Search for word under cursor
+            elif ch == ord('*'):
+                if viewer_cursor_line < len(lines):
+                    word = get_word_under_cursor(lines[viewer_cursor_line], viewer_cursor_col)
+                    if word:
+                        preview_text = preview.get("text", "") if isinstance(preview, dict) else preview
+                        file_search_query = word
+                        file_search_matches = find_matches_in_text(preview_text, word)
+                        # Find the next match after current cursor position
+                        file_search_current_idx = -1
+                        for i, (match_line, match_col) in enumerate(file_search_matches):
+                            if match_line > viewer_cursor_line or (match_line == viewer_cursor_line and match_col >= viewer_cursor_col):
+                                file_search_current_idx = i
+                                break
+                        # If no match found after cursor, wrap to first match
+                        if file_search_current_idx == -1 and file_search_matches:
+                            file_search_current_idx = 0
+                        # Jump to match
+                        if file_search_matches and file_search_current_idx >= 0:
+                            match_line, match_col = file_search_matches[file_search_current_idx]
+                            viewer_cursor_line = match_line
+                            viewer_cursor_col = match_col
+                            # Ensure visible
+                            if viewer_cursor_line < viewer_scroll_offset:
+                                viewer_scroll_offset = viewer_cursor_line
+                            elif viewer_cursor_line >= viewer_scroll_offset + visible_lines:
+                                viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
+            # n: Next match
+            elif ch == ord('n'):
+                if file_search_matches and file_search_current_idx >= 0:
+                    file_search_current_idx = (file_search_current_idx + 1) % len(file_search_matches)
+                    match_line, match_col = file_search_matches[file_search_current_idx]
+                    viewer_cursor_line = match_line
+                    viewer_cursor_col = match_col
+                    # Ensure visible
+                    if viewer_cursor_line < viewer_scroll_offset:
+                        viewer_scroll_offset = viewer_cursor_line
+                    elif viewer_cursor_line >= viewer_scroll_offset + visible_lines:
+                        viewer_scroll_offset = viewer_cursor_line - visible_lines + 1
+            # N: Previous match
+            elif ch == ord('N'):
+                if file_search_matches and file_search_current_idx >= 0:
+                    file_search_current_idx = (file_search_current_idx - 1) % len(file_search_matches)
+                    match_line, match_col = file_search_matches[file_search_current_idx]
+                    viewer_cursor_line = match_line
+                    viewer_cursor_col = match_col
                     # Ensure visible
                     if viewer_cursor_line < viewer_scroll_offset:
                         viewer_scroll_offset = viewer_cursor_line
@@ -800,6 +966,11 @@ def main(stdscr):
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
+                    # Clear search state
+                    file_search_mode = False
+                    file_search_query = ""
+                    file_search_matches = []
+                    file_search_current_idx = -1
 
         # Handle navigation mode
         else:
@@ -816,6 +987,11 @@ def main(stdscr):
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
                 viewer_scroll_offset = 0
+                # Clear search state
+                file_search_mode = False
+                file_search_query = ""
+                file_search_matches = []
+                file_search_current_idx = -1
             # Up: k, up-arrow, Ctrl-p
             elif ch in (curses.KEY_UP, ord('k'), 16):  # 16 = Ctrl-p
                 cursor = max(cursor-1, 0)
@@ -823,6 +999,11 @@ def main(stdscr):
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
                 viewer_scroll_offset = 0
+                # Clear search state
+                file_search_mode = False
+                file_search_query = ""
+                file_search_matches = []
+                file_search_current_idx = -1
             # Right: l, right-arrow, Ctrl-f, space
             elif ch in (curses.KEY_RIGHT, ord('l'), ord(' '), 6):  # 6 = Ctrl-f
                 if focused.is_dir:
@@ -851,12 +1032,22 @@ def main(stdscr):
                         i -= 1
                     if i >= 0:
                         cursor = i
+                        # Clear search state
+                        file_search_mode = False
+                        file_search_query = ""
+                        file_search_matches = []
+                        file_search_current_idx = -1
             # Ctrl-v: page down
             elif ch == 22:  # Ctrl-v
                 cursor = min(cursor + (h - 2), len(visible) - 1)
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
                 viewer_scroll_offset = 0
+                # Clear search state
+                file_search_mode = False
+                file_search_query = ""
+                file_search_matches = []
+                file_search_current_idx = -1
             # ESC starts Meta key sequences
             elif ch == 27:  # ESC - check next char
                 stdscr.nodelay(True)
@@ -867,16 +1058,31 @@ def main(stdscr):
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
+                    # Clear search state
+                    file_search_mode = False
+                    file_search_query = ""
+                    file_search_matches = []
+                    file_search_current_idx = -1
                 elif next_ch == ord('<'):  # Meta-<: beginning
                     cursor = 0
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
+                    # Clear search state
+                    file_search_mode = False
+                    file_search_query = ""
+                    file_search_matches = []
+                    file_search_current_idx = -1
                 elif next_ch == ord('>'):  # Meta->: end
                     cursor = len(visible) - 1
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
+                    # Clear search state
+                    file_search_mode = False
+                    file_search_query = ""
+                    file_search_matches = []
+                    file_search_current_idx = -1
                 # else: ESC alone does nothing in nav mode
             elif ch in (curses.KEY_ENTER, 10, 13):
                 curses.endwin()
