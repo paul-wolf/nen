@@ -1,6 +1,8 @@
 # nen
 
-A fast terminal-based file browser and code navigation tool.
+A fast terminal-based file browser and code navigation tool. nen is inspired by nnn but less feature rich and has a different focus. If you want a general terminal based file browser, https://github.com/jarun/nnn is the way to go. If you want a tool that is a little bit like a terminal based, read-only version of vscode, nen might work for you. 
+
+nen has a split view, tree on the left, current file on the right. It prioritises Python at this time.
 
 
 ## Features

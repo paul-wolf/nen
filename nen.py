@@ -523,7 +523,7 @@ def draw_file_content_search_input(stdscr, query):
     stdscr.addnstr(h - 1, 0, search_line[:w-1].ljust(w-1), w-1, curses.A_REVERSE)
     stdscr.refresh()
 
-def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None, file_search_matches=None, file_search_current_idx=-1, file_search_query="", focused_path=None):
+def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, viewer_cursor_line=0, viewer_cursor_col=0, viewer_scroll_offset=0, jump_stack=None, file_search_matches=None, file_search_current_idx=-1, file_search_query="", focused_path=None, nav_scroll_offset=0):
     h, w = stdscr.getmaxyx()
     stdscr.erase()
     file_search_matches = file_search_matches or []
@@ -534,7 +534,10 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
 
     # left pane - starts at row 1
     max_rows = h - 2  # Reserve space for header (row 0) and status bar (row h-1)
-    for i, n in enumerate(nodes[:max_rows]):
+    display_end = min(nav_scroll_offset + max_rows, len(nodes))
+    for i in range(nav_scroll_offset, display_end):
+        n = nodes[i]
+        screen_row = i - nav_scroll_offset + 1  # +1 to start below header
         sel = (i == cursor_idx)
         prefix = "  " * n.depth
         marker = ""
@@ -544,7 +547,7 @@ def draw(stdscr, left_w, nodes, cursor_idx, preview_data, viewer_mode=False, vie
         line = prefix + marker + name
         if sel and not viewer_mode:  # Only highlight in navigation mode
             stdscr.attron(curses.A_REVERSE)
-        stdscr.addnstr(i + 1, 0, line, left_w-1)  # +1 to start below header
+        stdscr.addnstr(screen_row, 0, line, left_w-1)
         if sel and not viewer_mode:
             stdscr.attroff(curses.A_REVERSE)
 
@@ -662,6 +665,15 @@ def main(stdscr):
     viewer_cursor_col = 0   # Column in the file
     viewer_scroll_offset = 0  # Top line being displayed
 
+    # Navigation mode scroll offset (for left pane)
+    # Initialize based on cursor position from loaded state
+    h, _ = stdscr.getmaxyx()
+    visible_rows = h - 2
+    if cursor >= visible_rows:
+        nav_scroll_offset = cursor - visible_rows + 1
+    else:
+        nav_scroll_offset = 0
+
     # Jump stack for jump-to-definition and jump-back
     # Each entry: (file_path, line, col, nav_cursor_pos)
     jump_stack = []
@@ -744,7 +756,7 @@ def main(stdscr):
         if fpath.is_file():
             save_state(start, fpath)
 
-        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack, file_search_matches, file_search_current_idx, file_search_query, fpath)
+        draw(stdscr, left_w, visible, cursor, preview, viewer_mode, viewer_cursor_line, viewer_cursor_col, viewer_scroll_offset, jump_stack, file_search_matches, file_search_current_idx, file_search_query, fpath, nav_scroll_offset)
 
         # Draw search popup if in file search mode
         if search_mode:
@@ -814,6 +826,12 @@ def main(stdscr):
                     selected_path = search_matches[search_selected][1]
                     _, cursor = find_node_in_tree(root, selected_path)
                     visible = build_visible(root)
+                    # Scroll so cursor is visible
+                    visible_rows = h - 2
+                    if cursor >= nav_scroll_offset + visible_rows:
+                        nav_scroll_offset = cursor - visible_rows + 1
+                    elif cursor < nav_scroll_offset:
+                        nav_scroll_offset = cursor
                     search_mode = False
                     search_query = ""
                     search_matches = []
@@ -848,7 +866,10 @@ def main(stdscr):
                         viewer_scroll_offset = max(0, viewer_scroll_offset - 3)
                         viewer_cursor_line = max(0, viewer_cursor_line - 3)
                     else:
+                        nav_scroll_offset = max(0, nav_scroll_offset - 3)
                         cursor = max(cursor - 3, 0)
+                        if cursor < nav_scroll_offset:
+                            nav_scroll_offset = cursor
                 # Scroll wheel down
                 elif bstate & curses.BUTTON5_PRESSED:
                     if viewer_mode:
@@ -858,12 +879,18 @@ def main(stdscr):
                         viewer_scroll_offset = min(max_line, viewer_scroll_offset + 3)
                         viewer_cursor_line = min(max_line, viewer_cursor_line + 3)
                     else:
+                        visible_rows = h - 2
+                        max_scroll = max(0, len(visible) - visible_rows)
+                        nav_scroll_offset = min(max_scroll, nav_scroll_offset + 3)
                         cursor = min(cursor + 3, len(visible) - 1)
+                        if cursor >= nav_scroll_offset + visible_rows:
+                            nav_scroll_offset = cursor - visible_rows + 1
                 # Left click
                 elif bstate & curses.BUTTON1_CLICKED:
-                    # Click in left pane (navigation) - account for header at row 0
-                    if mx < left_w and my > 0 and my - 1 < len(visible):
-                        cursor = my - 1  # -1 to account for header row
+                    # Click in left pane (navigation) - account for header at row 0 and scroll offset
+                    clicked_idx = nav_scroll_offset + my - 1  # -1 for header row
+                    if mx < left_w and my > 0 and clicked_idx < len(visible):
+                        cursor = clicked_idx
                         viewer_cursor_line = 0
                         viewer_cursor_col = 0
                         viewer_scroll_offset = 0
@@ -948,6 +975,12 @@ def main(stdscr):
                     if prev_path != fpath:
                         _, cursor = find_node_in_tree(root, prev_path)
                         visible = build_visible(root)
+                        # Scroll so cursor is visible
+                        visible_rows = h - 2
+                        if cursor >= nav_scroll_offset + visible_rows:
+                            nav_scroll_offset = cursor - visible_rows + 1
+                        elif cursor < nav_scroll_offset:
+                            nav_scroll_offset = cursor
                         focused = visible[cursor]
                         fpath = focused.path
                         if fpath not in preview_cache:
@@ -1037,6 +1070,12 @@ def main(stdscr):
                             if target_path != fpath:
                                 _, cursor = find_node_in_tree(root, target_path)
                                 visible = build_visible(root)
+                                # Scroll so cursor is visible
+                                visible_rows = h - 2
+                                if cursor >= nav_scroll_offset + visible_rows:
+                                    nav_scroll_offset = cursor - visible_rows + 1
+                                elif cursor < nav_scroll_offset:
+                                    nav_scroll_offset = cursor
                                 focused = visible[cursor]
                                 fpath = focused.path
                                 if fpath not in preview_cache:
@@ -1091,6 +1130,10 @@ def main(stdscr):
             # Down: j, down-arrow, Ctrl-n
             elif ch in (curses.KEY_DOWN, ord('j'), 14):  # 14 = Ctrl-n
                 cursor = min(cursor+1, len(visible)-1)
+                # Auto-scroll if cursor goes off screen
+                visible_rows = h - 2
+                if cursor >= nav_scroll_offset + visible_rows:
+                    nav_scroll_offset = cursor - visible_rows + 1
                 # Reset viewer state when changing files
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
@@ -1103,6 +1146,9 @@ def main(stdscr):
             # Up: k, up-arrow, Ctrl-p
             elif ch in (curses.KEY_UP, ord('k'), 16):  # 16 = Ctrl-p
                 cursor = max(cursor-1, 0)
+                # Auto-scroll if cursor goes off screen
+                if cursor < nav_scroll_offset:
+                    nav_scroll_offset = cursor
                 # Reset viewer state when changing files
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
@@ -1122,6 +1168,10 @@ def main(stdscr):
                         idx = cursor
                         if idx+1 < len(visible) and visible[idx+1].depth == focused.depth+1:
                             cursor = idx+1
+                            # Auto-scroll if cursor goes off screen
+                            visible_rows = h - 2
+                            if cursor >= nav_scroll_offset + visible_rows:
+                                nav_scroll_offset = cursor - visible_rows + 1
                 elif focused.path.is_file():
                     # Enter viewer mode for files
                     viewer_mode = True
@@ -1140,6 +1190,9 @@ def main(stdscr):
                         i -= 1
                     if i >= 0:
                         cursor = i
+                        # Auto-scroll if cursor goes off screen
+                        if cursor < nav_scroll_offset:
+                            nav_scroll_offset = cursor
                         # Clear search state
                         file_search_mode = False
                         file_search_query = ""
@@ -1147,7 +1200,11 @@ def main(stdscr):
                         file_search_current_idx = -1
             # Ctrl-v: page down
             elif ch == 22:  # Ctrl-v
-                cursor = min(cursor + (h - 3), len(visible) - 1)
+                visible_rows = h - 2
+                cursor = min(cursor + visible_rows, len(visible) - 1)
+                # Scroll so cursor is visible
+                if cursor >= nav_scroll_offset + visible_rows:
+                    nav_scroll_offset = cursor - visible_rows + 1
                 viewer_cursor_line = 0
                 viewer_cursor_col = 0
                 viewer_scroll_offset = 0
@@ -1162,7 +1219,11 @@ def main(stdscr):
                 next_ch = stdscr.getch()
                 stdscr.nodelay(False)
                 if next_ch == ord('v'):  # Meta-v: page up
-                    cursor = max(cursor - (h - 3), 0)
+                    visible_rows = h - 2
+                    cursor = max(cursor - visible_rows, 0)
+                    # Scroll so cursor is visible
+                    if cursor < nav_scroll_offset:
+                        nav_scroll_offset = cursor
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
@@ -1173,6 +1234,7 @@ def main(stdscr):
                     file_search_current_idx = -1
                 elif next_ch == ord('<'):  # Meta-<: beginning
                     cursor = 0
+                    nav_scroll_offset = 0
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
@@ -1183,6 +1245,8 @@ def main(stdscr):
                     file_search_current_idx = -1
                 elif next_ch == ord('>'):  # Meta->: end
                     cursor = len(visible) - 1
+                    visible_rows = h - 2
+                    nav_scroll_offset = max(0, len(visible) - visible_rows)
                     viewer_cursor_line = 0
                     viewer_cursor_col = 0
                     viewer_scroll_offset = 0
